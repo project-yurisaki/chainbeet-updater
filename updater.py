@@ -5,16 +5,16 @@ import os
 import tempfile
 import traceback
 from urllib.parse import quote, urljoin
-import zipfile
 
 import requests
 
 
 _base_url = 'https://d83fi0em6vlid.cloudfront.net/assets/'
+_manifest_name = 'chainbeet.manifest'
 
 
 def check_update(dir_path: str | Path) -> bool:
-    manifest_url = _base_url + 'android.manifest'
+    manifest_url = _base_url + _manifest_name
     try:
         response = requests.get(manifest_url)
         if response.status_code != 200:
@@ -25,7 +25,7 @@ def check_update(dir_path: str | Path) -> bool:
 
     remote_version = remote_manifest.get('version', '')
 
-    local_manifest_path = Path(dir_path) / 'android.manifest'
+    local_manifest_path = Path(dir_path) / _manifest_name
     if not local_manifest_path.exists():
         return True  # An update is needed when the local manifest is missing.
 
@@ -85,42 +85,13 @@ def _download_asset(package_url: str, asset_name: str, asset_info: dict, root: P
     )
 
 
-def _install_master_database(package_url: str, asset_info: dict, root: Path) -> None:
-    """Download master.zip and replace master.db with the archived database."""
-    response = requests.get(_asset_url(package_url, 'master.zip'))
-    if response.status_code != 200:
-        raise RuntimeError(f'Unable to download master.zip: HTTP {response.status_code}')
-
-    zip_content = response.content
-    expected_md5 = asset_info.get('md5', '')
-    actual_md5 = hashlib.md5(zip_content).hexdigest()
-    if expected_md5 and actual_md5.lower() != expected_md5.lower():
-        raise ValueError(
-            f'MD5 mismatch for master.zip: expected {expected_md5}, got {actual_md5}'
-        )
-
-    temp_zip_path = None
-    try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix='.zip') as temp_zip:
-            temp_zip.write(zip_content)
-            temp_zip_path = Path(temp_zip.name)
-
-        with zipfile.ZipFile(temp_zip_path, 'r') as zip_ref:
-            # master.db is the only file installed from this archive.
-            with zip_ref.open('master.db') as archived_db:
-                _write_asset(root / 'master.db', archived_db.read(), '')
-    finally:
-        if temp_zip_path is not None and temp_zip_path.exists():
-            temp_zip_path.unlink()
-
-
 def _write_manifest(root: Path, manifest: dict) -> None:
     manifest_content = json.dumps(manifest, indent=4, ensure_ascii=False).encode('utf-8')
-    _write_asset(root / 'android.manifest', manifest_content, '')
+    _write_asset(root / _manifest_name, manifest_content, '')
 
 
 def do_update(dir_path: str | Path) -> bool:
-    manifest_url = _base_url + 'android.manifest'
+    manifest_url = _base_url + _manifest_name
     root = Path(dir_path)
     root.mkdir(parents=True, exist_ok=True)
 
@@ -133,18 +104,15 @@ def do_update(dir_path: str | Path) -> bool:
         package_url = remote_manifest.get('packageUrl', _base_url)
         assets = remote_manifest.get('assets', {})
         if not isinstance(package_url, str) or not isinstance(assets, dict):
-            raise ValueError('Invalid android.manifest')
+            raise ValueError(f'Invalid {_manifest_name}')
 
-        master_asset = assets.get('master.zip')
-        if master_asset is not None:
-            if not isinstance(master_asset, dict):
-                raise ValueError('Invalid master.zip entry')
-            _install_master_database(package_url, master_asset, root)
+        # The manifest still advertises HTTP, but the asset server supports HTTPS.
+        if package_url.startswith('http://'):
+            package_url = 'https://' + package_url[len('http://'):]
 
-        # Other manifest entries are regular files and retain their listed paths.
+        # The v2 database is a regular asset; verify its downloaded bytes using
+        # assets[path].md5, and preserve masterDatabase metadata in the manifest.
         for asset_name, asset_info in assets.items():
-            if asset_name == 'master.zip':
-                continue
             if not isinstance(asset_name, str) or not isinstance(asset_info, dict):
                 raise ValueError('Invalid asset entry')
             _download_asset(package_url, asset_name, asset_info, root)
