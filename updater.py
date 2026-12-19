@@ -2,46 +2,78 @@ from pathlib import Path, PurePosixPath
 import hashlib
 import json
 import os
+import re
+import shutil
 import tempfile
+import time
 import traceback
 from urllib.parse import quote, urljoin
 
 import requests
 
 
-_base_url = 'https://d83fi0em6vlid.cloudfront.net/assets/'
+_base_url = 'https://d83fi0em6vlid.cloudfront.net/protected-assets/'
 _manifest_name = 'chainbeet.manifest'
+_hash_name = _manifest_name + '.hash'
+
+
+def _remote_hash() -> str:
+    response = requests.get(_base_url + _hash_name, timeout=30, allow_redirects=False)
+    if response.status_code != 200:
+        raise RuntimeError(f'Unable to check updates: HTTP {response.status_code}')
+    value = response.text.strip().lower()
+    if not re.fullmatch(r'[0-9a-f]{32}', value):
+        raise ValueError('Invalid remote manifest hash')
+    return value
+
+
+def _session_cookie(session_file: str | Path | None) -> str:
+    if session_file is None:
+        raise ValueError('A captured resource session is required; use --session-file')
+    data = json.loads(Path(session_file).read_text(encoding='utf-8'))
+    if data.get('baseUrl') != _base_url:
+        raise ValueError('The resource session is for a different CDN path')
+    expires = data.get('expiresAt')
+    if not isinstance(expires, (int, float)) or not time.time() < expires < float('inf'):
+        raise ValueError('The resource session has expired or has an invalid expiry')
+    names = (('policy', 'CloudFront-Policy'), ('signature', 'CloudFront-Signature'),
+             ('keyPairId', 'CloudFront-Key-Pair-Id'))
+    parts = []
+    for key, name in names:
+        value = data.get(key)
+        if not isinstance(value, str) or not value or any(c in value for c in '\r\n;'):
+            raise ValueError(f'Invalid resource session field: {key}')
+        parts.append(f'{name}={value}')
+    return '; '.join(parts) + '; CloudFront-Hash-Algorithm=SHA256'
 
 
 def check_update(dir_path: str | Path) -> bool:
-    manifest_url = _base_url + _manifest_name
+    # The hash is public; no Cookie is needed if the local assets are current.
+    expected_hash = _remote_hash()
+    root = Path(dir_path)
     try:
-        response = requests.get(manifest_url)
-        if response.status_code != 200:
-            return False  # Assume no update is needed when the remote manifest is unavailable.
-        remote_manifest = response.json()
-    except Exception:
-        return False  # Assume no update is needed on network errors.
-
-    remote_version = remote_manifest.get('version', '')
-
-    local_manifest_path = Path(dir_path) / _manifest_name
-    if not local_manifest_path.exists():
-        return True  # An update is needed when the local manifest is missing.
-
-    try:
-        with open(local_manifest_path, 'r', encoding='utf-8') as f:
-            local_manifest = json.load(f)
-        local_version = local_manifest.get('version', '')
-        return remote_version != local_version
-    except Exception:
-        return True  # An update is needed when the local manifest is invalid.
+        content = (root / _manifest_name).read_bytes()
+        if hashlib.md5(content).hexdigest() != expected_hash:
+            return True
+        manifest = json.loads(content)
+        assets = manifest['assets']
+        if not isinstance(assets, dict) or not assets:
+            return True
+        for name, info in assets.items():
+            path = _asset_path(root, name)
+            if hashlib.md5(path.read_bytes()).hexdigest().lower() != info['md5'].lower():
+                return True
+        return False
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return True
 
 
 def _asset_path(root: Path, asset_name: str) -> Path:
     """Return a safe local path for a manifest asset name."""
     relative_path = PurePosixPath(asset_name)
-    if relative_path.is_absolute() or '..' in relative_path.parts:
+    if (not isinstance(asset_name, str) or not asset_name or '\\' in asset_name
+            or ':' in asset_name or relative_path.is_absolute()
+            or '..' in relative_path.parts or relative_path.parts == ()):
         raise ValueError(f'Invalid asset path: {asset_name}')
     return root.joinpath(*relative_path.parts)
 
@@ -73,52 +105,78 @@ def _write_asset(destination: Path, content: bytes, expected_md5: str) -> None:
             temp_file_path.unlink()
 
 
-def _download_asset(package_url: str, asset_name: str, asset_info: dict, root: Path) -> None:
-    response = requests.get(_asset_url(package_url, asset_name))
+def _download_asset(package_url: str, asset_name: str, asset_info: dict, root: Path,
+                    cookie: str) -> None:
+    destination = _asset_path(root, asset_name)
+    response = requests.get(_asset_url(package_url, asset_name),
+                            headers={'Cookie': cookie}, timeout=60, allow_redirects=False)
     if response.status_code != 200:
         raise RuntimeError(f'Unable to download {asset_name}: HTTP {response.status_code}')
 
     _write_asset(
-        _asset_path(root, asset_name),
+        destination,
         response.content,
         asset_info.get('md5', ''),
     )
 
 
-def _write_manifest(root: Path, manifest: dict) -> None:
-    manifest_content = json.dumps(manifest, indent=4, ensure_ascii=False).encode('utf-8')
-    _write_asset(root / _manifest_name, manifest_content, '')
-
-
-def do_update(dir_path: str | Path) -> bool:
+def do_update(dir_path: str | Path, session_file: str | Path | None = None) -> bool:
     manifest_url = _base_url + _manifest_name
     root = Path(dir_path)
     root.mkdir(parents=True, exist_ok=True)
 
     try:
-        response = requests.get(manifest_url)
+        expected_hash = _remote_hash()
+        cookie = _session_cookie(session_file)
+        response = requests.get(manifest_url, params={'v': expected_hash},
+                                headers={'Cookie': cookie}, timeout=30,
+                                allow_redirects=False)
         if response.status_code != 200:
-            return False
-        remote_manifest = response.json()
-
-        package_url = remote_manifest.get('packageUrl', _base_url)
+            raise RuntimeError(f'Unable to download manifest: HTTP {response.status_code}')
+        if hashlib.md5(response.content).hexdigest() != expected_hash:
+            raise ValueError('Manifest MD5 does not match the public hash')
+        remote_manifest = json.loads(response.content)
         assets = remote_manifest.get('assets', {})
-        if not isinstance(package_url, str) or not isinstance(assets, dict):
+        if not isinstance(assets, dict) or not assets:
             raise ValueError(f'Invalid {_manifest_name}')
-
-        # The manifest still advertises HTTP, but the asset server supports HTTPS.
-        if package_url.startswith('http://'):
-            package_url = 'https://' + package_url[len('http://'):]
-
-        # The v2 database is a regular asset; verify its downloaded bytes using
-        # assets[path].md5, and preserve masterDatabase metadata in the manifest.
         for asset_name, asset_info in assets.items():
             if not isinstance(asset_name, str) or not isinstance(asset_info, dict):
                 raise ValueError('Invalid asset entry')
-            _download_asset(package_url, asset_name, asset_info, root)
+            _asset_path(root, asset_name)
+            if not re.fullmatch(r'[0-9a-fA-F]{32}', asset_info.get('md5', '')):
+                raise ValueError(f'Invalid asset MD5: {asset_name}')
+        database = remote_manifest.get('masterDatabase', {}).get('path')
+        if database not in assets:
+            raise ValueError('Manifest does not contain the master database asset')
 
-        # Commit the version only after every asset was successfully installed.
-        _write_manifest(root, remote_manifest)
+        # Like the client, override the stale packageUrl. Never send the captured
+        # Cookie to a host/path supplied by the manifest or an HTTP redirect.
+        with tempfile.TemporaryDirectory(prefix='.update-', dir=root) as temp_dir:
+            staging = Path(temp_dir)
+            for asset_name, asset_info in assets.items():
+                _download_asset(_base_url, asset_name, asset_info, staging, cookie)
+
+            # Preserve installed files before replacing anything. All downloads
+            # have passed their checksums by this point.
+            backup_root = root / 'backups'
+            backup_root.mkdir(exist_ok=True)
+            backup = Path(tempfile.mkdtemp(prefix='before-update-', dir=backup_root))
+            for name in [*assets, _manifest_name, _hash_name]:
+                installed = _asset_path(root, name)
+                if installed.is_file():
+                    destination = _asset_path(backup, name)
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(installed, destination)
+            for name in assets:
+                destination = _asset_path(root, name)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(_asset_path(staging, name), destination)
+
+            # Preserve exact bytes so the saved manifest still matches its hash.
+            _write_asset(root / _manifest_name, response.content, expected_hash)
+            _write_asset(root / _hash_name, expected_hash.encode('ascii'), '')
+            print(f'Installed manifest v{remote_manifest.get("version", "?")}; '
+                  f'backup saved in {backup}')
     except Exception:
         traceback.print_exc()
         return False

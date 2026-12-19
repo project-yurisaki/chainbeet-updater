@@ -7,11 +7,14 @@ Downloads and verifies the ChainBeeT asset updates described by the remote manif
 
 ## Usage
 
+> [!Note]
+> Downloading protected updates needs a valid resource-session JSON captured from the running game (`baseUrl`, `expiresAt`, `policy`, `signature`, and `keyPairId`). Obtaining this session may depend on the game’s integrity and authorization checks.
+
 Install the dependency, then run the updater:
 
 ```bash
 pip install requests
-python main.py
+python main.py --session-file path/to/asset-session.json
 ```
 
 Assets are written to `assets/` by default. Use another directory when needed:
